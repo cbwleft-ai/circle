@@ -315,6 +315,7 @@ sequenceDiagram
 | 定时任务存储 | `src/core/schedule-store.ts` | JSON 持久化、触发历史 |
 | 工作空间 | `src/core/workspace.ts` | Worker 目录/任务工作空间（`tasks/<id>`）/产出物归档（`outputs/<id>`）/过期清理；产出物只读访问（清单 + 文本读取 + 原始字节读取，防目录穿越/二进制拒绝/大小上限） |
 | 文本工具 | `src/core/text.ts` | `summarizeText`（头尾兼顾摘要）、`formatBytes`、`inferMimeType` |
+| 附件作用域 | `src/core/turn-attachments.ts` | 上行附件仅「上传它的那一轮」有效、结束即清，防止历史附件被重复带入后续不相关任务 |
 | IM 适配器 | `src/im/*` | 统一接口，console/http/weixin(官方)/feishu(飞书)/wechat(wechaty) 实现；`sendFile` 可选（微信与飞书通道支持文件/图片附件） |
 | 团队 | `src/team/agent-team.ts` | 组合三角色、消息路由、轮次状态检查、结果汇报、产出物网关（`listArtifacts`/`readArtifact`/`getTaskResult`/`sendArtifact`） |
 

@@ -309,6 +309,9 @@ npm start
 - **微信 iLink**：`type=4` 文件消息按 `media`（`full_url` / `encrypt_query_param` + `aes_key`）下载并解密；
 - 任务派发时附件复制到 `tasks/<taskId>/inputs/`，Worker 可直接用 `read/bash` 查看原文件；
   下载失败会以文本提示告知用户，不静默丢弃。
+- **附件作用域**：上行附件只随「上传它的那一轮」派发附加（同轮多次派发共享），
+  本轮 Coordinator 处理结束后即清空，不会跨轮带入后续不相关任务的输入；
+  需要再次分析图片/文件时可基于任务产出物或重新上传。
 
 ### 富文本（Markdown）
 

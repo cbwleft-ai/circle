@@ -23,6 +23,7 @@ import { TaskStore } from "../core/task-store.js";
 import { UsageStore } from "../core/usage.js";
 import { formatBytes, summarizeText } from "../core/text.js";
 import { AttachmentStore, buildMessageWithAttachments } from "../core/upload.js";
+import { TurnAttachmentScope } from "../core/turn-attachments.js";
 import { MessageMerger } from "../core/message-merge.js";
 import type {
   ChatMessage,
@@ -69,11 +70,11 @@ export class AgentTeam implements TeamGateway {
   /** 串行化所有 Coordinator 会话操作（正确性优先；跨会话并行后置） */
   private coordinatorQueue: Promise<unknown> = Promise.resolve();
   /**
-   * 各会话最近一次携带图片附件的落盘路径（issue #3）：
-   * 用户发图后，本轮及后续轮次的派发会确定性附加这些图片（替换式更新，不自动清除，
-   * 支持「请描述刚才那张图」这类不带图的追问）。
+   * 单轮附件作用域（issue：历史上传附件被重复带入后续不相关任务）：
+   * 上行附件只在本轮 Coordinator 处理期间有效，处理结束即清空，绝不跨轮保留，
+   * 避免旧上传被带进后续不相关任务的输入。
    */
-  private readonly pendingAttachments = new Map<string, TaskAttachment[]>();
+  private readonly attachmentScope = new TurnAttachmentScope();
   /**
    * 连续消息合并器：同一会话合并窗口内的多条消息（如照片 + 描述）归为一批，
    * Coordinator 只回一轮，避免每条消息各回一条造成割裂。
@@ -121,8 +122,6 @@ export class AgentTeam implements TeamGateway {
   private sendFile?: (chatId: string, file: OutboundFile, target?: OutboundTarget) => Promise<void>;
   /** conversationKey → { chatId, threadKey } 映射（issue #54） */
   private readonly conversations = new Map<string, { chatId: string; threadKey?: string }>();
-  /** 各会话最近一次发言的发送者（派发时归因；同一会话经全局队列串行访问） */
-  private readonly activeSenders = new Map<string, string | undefined>();
 
   async start(): Promise<void> {
     await this.coordinator.start();
@@ -207,22 +206,21 @@ export class AgentTeam implements TeamGateway {
     this.turnCount++;
     const convKey = conversationKeyOf(msg.chatId, msg.threadKey);
     this.conversations.set(convKey, { chatId: msg.chatId, threadKey: msg.threadKey });
-    this.activeSenders.set(convKey, msg.senderId);
 
     // 0) 多模态：保存图片/文件附件并把本地路径注入消息文本（issue #3）
     let coordinatorText = msg.text;
+    let turnAttachments: TaskAttachment[] | undefined;
     if ((msg.attachments ?? []).length > 0) {
       const saved = this.attachmentStore.save(msg.chatId, msg.attachments!);
       if (saved.length > 0) {
-        this.pendingAttachments.set(
-          this.attachmentKey(convKey, msg.senderId),
-          saved.map((s) => ({
-            path: s.localPath,
-            mimeType: s.mimeType,
-            kind: s.kind,
-            name: s.name,
-          })),
-        );
+        // 本轮附件只在本轮 Coordinator 处理期间有效（见 attachmentScope）：
+        // 处理结束即清空，不跨轮保留，历史附件不会被带进后续不相关任务。
+        turnAttachments = saved.map((s) => ({
+          path: s.localPath,
+          mimeType: s.mimeType,
+          kind: s.kind,
+          name: s.name,
+        }));
         coordinatorText = buildMessageWithAttachments(msg.text, saved);
         log.info("team", `已保存 ${saved.length} 个附件（chat=${msg.chatId}）`);
       }
@@ -252,8 +250,11 @@ export class AgentTeam implements TeamGateway {
     }
 
     // 2) Coordinator 处理（文本已富化：附件路径以【图片】标记注入）
+    // 附件作用域只在本次 respond 内有效：派发时可见，结束即清。
     const reply = await this.enqueueCoordinator(() =>
-      this.coordinator.respond(convKey, coordinatorText),
+      this.attachmentScope.run(turnAttachments, () =>
+        this.coordinator.respond(convKey, coordinatorText),
+      ),
     );
     if (reply) await this.outbox(msg.chatId, reply, { threadKey: msg.threadKey });
 
@@ -292,12 +293,6 @@ export class AgentTeam implements TeamGateway {
   /** 附件归属键：群聊按 (conversationKey, senderId) 隔离；无 senderId 时退化为会话键 */
   private attachmentKey(conversationKey: string, senderId?: string): string {
     return senderId ? `${conversationKey}:${senderId}` : conversationKey;
-  }
-
-  /** 取当前会话当前发送者的待附加图片（带会话键兜底） */
-  private pendingFor(conversationKey: string): TaskAttachment[] {
-    const senderKey = this.attachmentKey(conversationKey, this.activeSenders.get(conversationKey));
-    return this.pendingAttachments.get(senderKey) ?? this.pendingAttachments.get(conversationKey) ?? [];
   }
 
   /** conversationKey → { chatId, threadKey }；未注册时视为 chatId 主会话 */
@@ -351,10 +346,14 @@ export class AgentTeam implements TeamGateway {
 
     // 长程判定：Coordinator 标记 或 启发式兜底
     const long = longFlag || LONG_TASK_PATTERNS.some((re) => re.test(description));
-    // 多模态：把该会话最近一次图片附件确定性附加到任务（不依赖 LLM 转述路径，issue #3）
+    // 多模态：只附加「本轮上传」的附件（同轮多次派发共享）；
+    // 不依赖 LLM 转述路径，也不跨轮携带历史附件（issue #3 / 历史附件污染回归）
     const conv = this.conversationRef(conversationKey);
-    const pending = this.pendingFor(conversationKey);
-    const { description: finalDescription, attachments } = buildDispatchWithAttachments(description, pending);
+    const turnAttachments = this.attachmentScope.get();
+    const { description: finalDescription, attachments } = buildDispatchWithAttachments(
+      description,
+      turnAttachments,
+    );
     const task = this.taskStore.create({
       title,
       description: finalDescription,
@@ -676,7 +675,7 @@ export class AgentTeam implements TeamGateway {
 }
 
 /**
- * 派发时把会话待处理的图片附件确定性附加到任务（纯函数，便于测试）。
+ * 派发时把「本轮上传」的附件确定性附加到任务（纯函数，便于测试）。
  * 有附件时在描述尾部追加说明，并返回 attachments 供任务持久化。
  */
 export function buildDispatchWithAttachments(

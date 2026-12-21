@@ -1469,6 +1469,150 @@ export async function runUnitTests(): Promise<TestResult[]> {
   );
 
   results.push(
+    await runCase("U-55", "多模态", "TurnAttachmentScope：附件仅本轮有效，结束即清（含异常）", async (t) => {
+      const { TurnAttachmentScope } = await import("../src/core/turn-attachments.js");
+      const scope = new TurnAttachmentScope();
+      const att = [{ path: "/tmp/a.png", kind: "image" as const, mimeType: "image/png" }];
+
+      scope.begin(att);
+      t.assert(scope.get() === att, "begin 后应返回本轮附件");
+      scope.end();
+      t.assert(scope.get() === undefined, "end 后应清空");
+      scope.begin(att);
+      scope.begin([]);
+      t.assert(scope.get() === undefined, "begin(空) 应清空本轮附件");
+
+      const seen = await scope.run(att, async () => scope.get());
+      t.assert(seen === att, "run 内部应能取到本轮附件");
+      t.assert(scope.get() === undefined, "run 结束后应清空");
+
+      let threw = false;
+      try {
+        await scope.run(att, async () => {
+          throw new Error("boom");
+        });
+      } catch {
+        threw = true;
+      }
+      t.assert(threw, "run 应透传异常");
+      t.assert(scope.get() === undefined, "run 抛错后也应清空");
+
+      scope.begin(att);
+      scope.end();
+      scope.begin(undefined);
+      t.assert(scope.get() === undefined, "新一轮无附件不应继承历史附件");
+    }),
+  );
+
+  results.push(
+    await runCase("U-56", "多模态", "同轮附件随派发附加，但不跨轮带入后续不相关任务", async (t) => {
+      const { AgentTeam } = await import("../src/team/agent-team.js");
+      const { loadConfig } = await import("../src/config.js");
+      const dir = mkdtempSync(join(tmpdir(), "circle-unit-turn-att-"));
+      try {
+        const img = join(dir, "shot.png");
+        writeFileSync(img, "png-bytes");
+        const team = new AgentTeam({
+          config: { ...loadConfig(), dataDir: dir, messageMergeMs: 0, statusCheckInterval: 1_000_000 },
+          workers: [],
+          outbox: async () => {},
+          modelRuntime: undefined as never,
+        });
+        // 注入假 Worker 并短路执行链路，聚焦「附件作用域」行为
+        (team as unknown as { workers: Map<string, unknown> }).workers.set("w", {
+          config: { name: "w", description: "测试 Worker", cwd: dir, tools: [] },
+          runTask: async () => ({ result: "", usage: {} }),
+        });
+        (team as unknown as { executeTask: unknown }).executeTask = async () => "";
+        // 模拟 Coordinator：第一轮派发两次任务，第二轮派发一次
+        let calls = 0;
+        (team as unknown as { coordinator: { respond: (k: string) => Promise<string> } }).coordinator.respond =
+          async (conversationKey: string) => {
+            calls++;
+            if (calls === 1) {
+              await team.dispatch(conversationKey, "w", "任务1", "执行任务", false);
+              await team.dispatch(conversationKey, "w", "任务2", "执行任务", false);
+            } else {
+              await team.dispatch(conversationKey, "w", "任务3", "执行任务", false);
+            }
+            return "好的";
+          };
+
+        // 第一轮：上传附件，Coordinator 同轮派发两次（都应带本轮附件）
+        await team.handleUserMessage({
+          chatId: "c1",
+          text: "看下这张图",
+          attachments: [{ kind: "image", name: "shot.png", mimeType: "image/png", localPath: img }],
+        });
+        // 第二轮：无附件的无关消息（不应再带历史附件）
+        await team.handleUserMessage({ chatId: "c1", text: "写一份周报" });
+
+        const tasks = team.taskStore.list({ requestChatId: "c1" });
+        t.assertEqual(tasks.length, 3, "应派发 3 个任务");
+        const byTitle = (title: string) => tasks.find((x) => x.title === title)!;
+        const first = byTitle("任务1");
+        const second = byTitle("任务2");
+        const third = byTitle("任务3");
+        t.assert((first.attachments ?? []).length === 1, "同轮第一次派发应带本轮附件");
+        t.assert((second.attachments ?? []).length === 1, "同轮第二次派发也应带本轮附件");
+        t.assert(
+          third.attachments === undefined,
+          `后续不相关任务不应带历史附件，实际 ${JSON.stringify(third.attachments)}`,
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  results.push(
+    await runCase("U-57", "多模态", "上传轮未派发时附件也在轮末清空（不污染下一轮）", async (t) => {
+      const { AgentTeam } = await import("../src/team/agent-team.js");
+      const { loadConfig } = await import("../src/config.js");
+      const dir = mkdtempSync(join(tmpdir(), "circle-unit-turn-att2-"));
+      try {
+        const img = join(dir, "shot.png");
+        writeFileSync(img, "png-bytes");
+        const team = new AgentTeam({
+          config: { ...loadConfig(), dataDir: dir, messageMergeMs: 0, statusCheckInterval: 1_000_000 },
+          workers: [],
+          outbox: async () => {},
+          modelRuntime: undefined as never,
+        });
+        (team as unknown as { workers: Map<string, unknown> }).workers.set("w", {
+          config: { name: "w", description: "测试 Worker", cwd: dir, tools: [] },
+          runTask: async () => ({ result: "", usage: {} }),
+        });
+        (team as unknown as { executeTask: unknown }).executeTask = async () => "";
+        let calls = 0;
+        (team as unknown as { coordinator: { respond: (k: string) => Promise<string> } }).coordinator.respond =
+          async (conversationKey: string) => {
+            calls++;
+            // 第一轮只闲聊不派发（模拟安全拦截/纯对话），第二轮才派发
+            if (calls === 2) await team.dispatch(conversationKey, "w", "后续任务", "执行任务", false);
+            return "好的";
+          };
+
+        await team.handleUserMessage({
+          chatId: "c1",
+          text: "看下这张图",
+          attachments: [{ kind: "image", name: "shot.png", mimeType: "image/png", localPath: img }],
+        });
+        await team.handleUserMessage({ chatId: "c1", text: "写一份周报" });
+
+        const tasks = team.taskStore.list({ requestChatId: "c1" });
+        t.assertEqual(tasks.length, 1, "应只派发 1 个任务");
+        t.assert(
+          tasks[0]!.attachments === undefined,
+          `上传轮未消费的附件不应带到下一轮，实际 ${JSON.stringify(tasks[0]!.attachments)}`,
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  results.push(
     await runCase("U-35", "多模态", "Coordinator 提示词含多模态派发规则（图片标记→派发 Worker）", async (t) => {
       const { CoordinatorAgent } = await import("../src/agents/coordinator.js");
       const { loadConfig } = await import("../src/config.js");
